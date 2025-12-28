@@ -1,0 +1,282 @@
+Trivial File Transfer Protocol (TFTP) is a simple, 
+lightweight file transfer protocol used for transferring files between devices over a network.
+It operates on UDP port 69 and is commonly used in scenarios where a minimalistic and efficient file transfer method is required.
+Trivial File Transfer Protocol (TFTP) is a lightweight file transfer protocol that operates
+over UDP port 69. It is designed for simple and efficient file transfers, primarily used in scenarios where minimal overhead is req
+Unlike FTP, TFTP lacks authentication 
+scenarios where minimal overhead is required. Unlike FTP, TFTP lacks authentication and encryption, making it unsuitable for secure file transfers but ideal
+for network booting, firmware updates, and configuration file transfers. It follows a block-based
+blocks (typically 512 bytes), and each block must be acknowledged before the next one is sent. Due to its simplicity, TFTP is commonly used in PXE boot environments 
+to load operating systems onto diskle and in networking devices like routers and switches for firmware upgrades. However, its lack of security features and reliance 
+on UDP make it vulnerable to packet loss and unauthorized access, limiting its use in modern secure environments.onfi
+
+
+
+### Overview of the TFTP Project
+
+This project implements a basic **Trivial File Transfer Protocol (TFTP)** client and server in C. TFTP is a simple, lightweight protocol for transferring files over UDP (User Datagram Protocol), commonly used for bootstrapping devices or simple file exchanges without authentication or complex features. It supports two main operations:
+- **Read Request (RRQ)**: Client requests a file from the server (equivalent to "get").
+- **Write Request (WRQ)**: Client sends a file to the server (equivalent to "put").
+
+Key features in this implementation:
+- **UDP-based**: Uses datagram sockets for connectionless communication.
+- **Block-based transfer**: Files are sent in 512-byte blocks, with acknowledgments (ACKs) for each block to handle reliability (though no full retransmission timers are implemented beyond basic retries).
+- **Transfer Modes**:
+  - **Normal (MODE_NORMAL = 0)**: Default, treated like octet but without explicit binary handling.
+  - **Octet (MODE_OCTET = 1)**: Binary mode (raw bytes, no conversions).
+  - **NetASCII (MODE_NETASCII = 2)**: Text mode with line-ending conversions (\n ↔ \r\n) for cross-platform compatibility.
+- **Error Handling**: Basic checks for file existence, socket errors, and TFTP error packets (e.g., "File not found").
+- **File Management**: On write (server side), existing files are backed up as "old_<filename>". On read (client side), existing files are renamed to "new_<filename>".
+- **Port**: Fixed at 6969 (non-standard; official TFTP uses 69).
+- **Buffer Size**: 516 bytes (4-byte header + 512-byte data).
+
+The project is split across multiple files for modularity:
+- **tftp.h**: Shared definitions (structs, enums, constants, prototypes).
+- **tftp_server.c**: Server executable (handles incoming requests).
+- **tftp.c**: Shared utility functions (file sending/receiving logic).
+- **tftp_client.h**: Client-specific structs and prototypes.
+- **tftp_client.c**: Client executable (interactive CLI).
+
+To build and run:
+- Compile server: `gcc -o tftp_server tftp_server.c tftp.c`
+- Compile client: `gcc -o tftp_client tftp_client.c tftp.c`
+- Run server: `./tftp_server` (listens on 127.0.0.1:6969).
+- Run client: `./tftp_client`, then use commands like `connect 127.0.0.1`, `put file.txt`, `get file.txt`.
+
+Now, let's break it down step by step, starting with shared components and then diving into server and client logic.
+
+### Step 1: Shared Components (tftp.h and tftp.c)
+
+#### 1.1 Constants and Definitions (tftp.h)
+These are foundational for both server and client:
+- **PORT (6969)**: UDP port for communication.
+- **BUFFER_SIZE (516)**: Max packet size (4-byte header + 512-byte data).
+- **TIMEOUT_SEC (5)**: Unused in code (intended for future timeout handling).
+- **BLOCK_SIZE (512)**: Data payload per packet.
+- **Modes**: Enum-like defines for transfer modes (0=Normal, 1=Octet, 2=NetASCII). These influence the "mode" string in requests (e.g., "octet" or "netascii") and data conversions.
+- **OpCodes**: Enum for TFTP operations:
+  - `RRQ=1`: Client requests file download.
+  - `WRQ=2`: Client requests file upload.
+  - `DATA=3`: Data block packet.
+  - `ACK=4`: Acknowledgment for a block.
+  - `ERROR=5`: Error packet (e.g., file not found).
+
+#### 1.2 Packet Structure (tftp.h)
+All communication uses a fixed-size `tftp_packet` struct for UDP payloads:
+```c
+typedef struct {
+    uint16_t opcode; // 2 bytes: OpCode (network byte order via htons/ntohs)
+    union {  // Variable body based on opcode (saves space)
+        struct {  // For RRQ/WRQ
+            char filename[256];
+            char mode[8];  // e.g., "octet" or "netascii"
+        } request;
+        struct {  // For DATA
+            uint16_t block_number;  // 2 bytes: Sequential block ID (starts at 1)
+            char data[512];         // Payload
+        } data_packet;
+        struct {  // For ACK
+            uint16_t block_number;  // Matches the DATA block it acknowledges
+        } ack_packet;
+        struct {  // For ERROR
+            uint16_t error_code;    // e.g., 1 = File Not Found
+            char error_msg[512];    // Null-terminated string
+        } error_packet;
+    } body;
+} tftp_packet;
+```
+- Packets are sent/received via `sendto()`/`recvfrom()` with UDP sockets.
+- Byte order: `htons()`/`ntohs()` ensures network byte order (big-endian).
+- Size: Always ≤516 bytes; for DATA, actual size is 4 + bytes_sent (shorter for last block).
+
+#### 1.3 Shared Functions (tftp.c)
+These handle the core transfer loop, used by both server (for RRQ responses) and client (potentially, but mainly server-called).
+
+##### 1.3.1 `send_file()`: Server Sends File to Client (RRQ Response)
+This reads a file in 512-byte blocks and sends DATA packets, waiting for ACKs.
+- **Inputs**: Socket FD, client address, filename, mode.
+- **Steps**:
+  1. Open file in read-only mode (`O_RDONLY`). Exit if fails.
+  2. Initialize `block_number = 1`.
+  3. Loop until end-of-file:
+     - Zero packet buffer.
+     - Set `opcode = DATA`, `block_number` (host-to-network).
+     - Read up to 512 bytes into `data[]`. If <0, error and exit.
+     - **Mode Handling (NetASCII only)**:
+       - If `mode == MODE_NETASCII`:
+         - Scan read data for `\r\n` sequences.
+         - Convert each `\r\n` to single `\n` (stores in temp `buffer[]`).
+         - Send packet with adjusted size (4 + converted_bytes). **Note**: This is non-standard; typical TFTP sends canonical `\r\n` from server.
+       - Else (Normal/Octet): Send raw data (4 + bytes_read).
+     - Send via `sendto()`.
+     - Receive ACK via `recvfrom()`. Check: Must be ACK opcode, matching block_number. If not, error and exit.
+     - Print "Block X sent and acknowledged."
+     - Increment block_number.
+     - Break if bytes_read < 512 (last block).
+  4. Close file, print "File transfer complete!"
+
+- **Reliability**: Simple ACK wait; no timeout/retransmit (relies on UDP retries in loop).
+- **Edge Cases**: Empty files (immediate last block), read errors.
+
+##### 1.3.2 `receive_file()`: Server Receives File from Client (WRQ Response)
+This receives DATA blocks, writes to file, and sends ACKs.
+- **Inputs**: Same as `send_file`.
+- **Steps**:
+  1. Open/create file in write mode (`O_WRONLY | O_CREAT | O_TRUNC`, mode 0666). Exit if fails.
+  2. Set `expected_block = 1`.
+  3. Infinite loop:
+     - Receive packet via `recvfrom()` (updates client address/len). If <0, print error and continue (wait for retransmit).
+     - Validate: Must be DATA opcode, block_number == expected_block.
+       - If yes:
+         - Write data to file (n - 4 bytes, raw; **no NetASCII conversion here**—server assumes incoming data is ready).
+         - Print "Received Block X, writing Y bytes."
+         - Send ACK packet (opcode=ACK, block_number=expected_block).
+         - Increment expected_block.
+         - If (n - 4) < 512, print "File transfer complete!", close file, break.
+       - If no (wrong opcode/block):
+         - Print "Unexpected block... Requesting retransmission."
+         - Resend ACK for previous block (expected_block - 1) to trigger client retry.
+  4. Print "Server is idle..."
+
+- **Reliability**: Resends last ACK on mismatch; no timeouts.
+- **Edge Cases**: Out-of-order blocks (triggers retry), short packets.
+
+### Step 2: Server Implementation (tftp_server.c)
+
+The server is a single-threaded UDP listener that processes one request at a time.
+
+#### 2.1 Main Function
+- **Setup**:
+  1. Create UDP socket (`AF_INET, SOCK_DGRAM, 0`). Exit if fails.
+  2. Zero and configure `server_addr`: Family=AF_INET, IP=127.0.0.1, port=6969 (htons).
+  3. Bind socket to address. Exit if fails.
+  4. Print "TFTP Server listening on port 6969."
+- **Main Loop** (Infinite):
+  1. Receive packet into `tftp_packet` via `recvfrom()` (≤516 bytes, updates client_addr/len).
+  2. If receive fails, print error and continue.
+  3. Call `handle_client()` with packet.
+- **Cleanup**: Close socket (unreachable due to infinite loop).
+
+#### 2.2 `handle_client()`: Process Incoming Request
+Parses opcode and dispatches.
+- Extract filename from `packet->body.request.filename`.
+- **If WRQ (Write Request)**:
+  1. Print "Received write request for file: X".
+  2. **File Backup**:
+     - `stat(filename, &file_stat)`: If exists (==0), rename to "old_X" via `rename()`. Print confirmation.
+  3. Create empty file: `open(filename, O_WRONLY | O_CREAT | O_TRUNC, 0666)`. Close immediately. Exit if fails.
+  4. Send ACK (block 0) to acknowledge WRQ (non-standard; TFTP typically ACKs after first DATA, but here it's preemptive).
+  5. Call `receive_file()` with MODE_NORMAL (ignores client-requested mode).
+- **If RRQ (Read Request)**:
+  1. Print "Received read request for file: X".
+  2. `stat()`: If doesn't exist (!=0):
+     - Send ERROR packet (code=1, msg="File not found").
+     - Print error, return.
+  3. Print "File found. Sending..."
+  4. Send ACK (block 0) for RRQ (again, non-standard preemptive ACK).
+  5. Call `send_file()` with MODE_NORMAL.
+- **Unhandled**: Other opcodes ignored (e.g., no direct DATA/ACK support outside transfers).
+
+- **Notes**: Always uses MODE_NORMAL for transfers (client mode in request is parsed but ignored). No multi-client support (blocks on single transfer).
+
+### Step 3: Client Implementation (tftp_client.h and tftp_client.c)
+
+The client is an interactive CLI tool. It doesn't "connect" with a handshake—instead, it creates a socket and sends requests on demand.
+
+#### 3.1 Client Struct (tftp_client.h)
+```c
+typedef struct {
+    int sockfd;                    // UDP socket
+    struct sockaddr_in server_addr; // Server address
+    socklen_t server_len;          // Address length
+    char server_ip[INET_ADDRSTRLEN]; // IP string
+    int mode;                      // Current transfer mode (0-2)
+} tftp_client_t;
+```
+- Tracks state for reuse across commands.
+
+#### 3.2 Prototypes (tftp_client.h)
+- `connect_to_server()`: Socket setup (no actual connect).
+- `put_file()`: Upload file.
+- `get_file()`: Download file.
+- `disconnect()`: Close socket.
+- `process_command()`: CLI parser.
+- `send_request()`/`receive_request()`: Unused in code (likely stubs).
+
+#### 3.3 Main Function (tftp_client.c)
+- Initialize `tftp_client_t client` (zeroed) and `is_connect=0`.
+- Infinite CLI loop:
+  1. Print menu: "1. connect 2. put 3. get 4. mode 5. exit\ntftp> ".
+  2. Read command via `fgets()` (strip newline).
+  3. Call `process_command(&client, command, &is_connect)`.
+
+#### 3.4 `process_command()`: CLI Handler
+- **"connect"**: Prompt for IP, call `connect_to_server(ip, PORT)`, set `is_connect=1`.
+- **"put"**: If not connected, error. Else: Prompt filename, open RDONLY, call `put_file(filename, fd)`, close FD.
+- **"get"**: If not connected, error. Else: Prompt filename, call `get_file(filename)`.
+- **"mode"**: Prompt 1-3, set `client->mode` (Normal/Octet/NetASCII), print confirmation.
+- **"exit"**: Call `disconnect()`, `exit(0)`.
+- **Invalid**: Print error.
+
+#### 3.5 `connect_to_server()`: Socket Initialization
+- Create UDP socket. Exit if fails.
+- Zero and set `server_addr`: Family=AF_INET, port=htons(PORT), IP=inet_addr(ip).
+- Set len and copy IP string.
+- Print "Connected to server X on port Y" (logical connect; no packet sent).
+
+#### 3.6 `put_file()`: Upload (WRQ)
+- **Steps**:
+  1. Zero packet.
+  2. Build WRQ: `opcode=WRQ`, copy filename, set mode string ("netascii" for Normal/NetASCII, "octet" for Octet).
+  3. Send full packet via `sendto()`. Print "Write request sent...".
+  4. Receive ACK via `recvfrom()`. Check opcode==ACK; error if not.
+  5. Print "Server ACK received...".
+  6. Loop while `read(fd, data, 512) > 0`:
+     - Set `opcode=DATA`, `block_number++` (starts at 1).
+     - **NetASCII Handling**:
+       - If mode==NetASCII: Scan data, insert `\r` before each `\n` (expands to buffer[]), update bytes_read.
+       - Else: Raw data.
+     - Send (4 + bytes_read) via `sendto()`.
+     - Receive ACK, check opcode==ACK and block_number match; error if not.
+     - Print "Block X sent...".
+  7. Handle read error or success print.
+- **Notes**: Expands data in NetASCII (could exceed 512 if many \n), but sends adjusted size. No last-block special handling beyond read==0.
+
+#### 3.7 `get_file()`: Download (RRQ)
+- **Steps**:
+  1. Zero packet.
+  2. Build RRQ: `opcode=RRQ`, copy filename, set mode string (as in put).
+  3. Send via `sendto()`. Print "Read request sent...".
+  4. Receive response via `recvfrom()`.
+     - If <0, error.
+     - If ERROR opcode, print "Server error: File not found.", return.
+  5. Assume ACK, print "Server ACK received...".
+  6. **File Rename**: If local file exists (`access(F_OK)==0`), set new_filename="new_X".
+  7. Open/create new_filename (O_WRONLY | O_CREAT | O_TRUNC, 0666).
+  8. Set `expected_block=1`.
+  9. Loop:
+     - Receive packet. If <0, continue.
+     - Validate DATA and block==expected_block:
+       - **NetASCII Handling**:
+         - If mode==NetASCII: Scan data, insert `\r` before `\n` (expands to buffer[]), write buffer.
+         - Else: Write raw (n-4 bytes).
+       - Print "Received Block X, writing Y bytes...".
+       - Send ACK for block.
+       - Increment expected_block.
+       - If (n-4) < 512, print "File transfer complete! Saved as: Z", break.
+     - Else: Print mismatch, resend ACK for (expected-1).
+  10. Close FD, print "File received successfully!".
+
+- **Notes**: NetASCII insertion on receive assumes server sends `\n`-only (matches server's send_file conversion). Potential expansion >512.
+
+#### 3.8 `disconnect()`: Cleanup
+- Close socket, print "Disconnected...".
+
+### Step 4: Potential Issues and Extensions
+- **Non-Standard Behaviors**: Preemptive ACK for requests (TFTP spec starts ACKs at block 1). Server ignores client mode.
+- **Reliability Gaps**: No timeouts (use `select()` or alarms). No duplicate ACK handling.
+- **NetASCII Logic**: Server converts outgoing `\r\n`→`\n` (uncommon); client expands both ways. Test with text files.
+- **Security**: No auth; runs on localhost. Add checks for path traversal in filenames.
+- **Extensions**: Add timeouts, multi-threading for server, full error codes, directory listings (extension opcode).
+
+This covers the project fully. To test: Create a text/binary file, run server, connect client, put/get, and verify files/renames.
